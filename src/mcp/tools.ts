@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { BlizzardClient } from '../blizzard/client.js';
+import type { BlizzardClient } from '../blizzard/client.js';
 import { gamedataEndpoints } from '../blizzard/endpoints/gamedata.js';
 import { profileEndpoints } from '../blizzard/endpoints/profileEndpoints.js';
 import {
@@ -15,7 +15,6 @@ import { characterAchievementsSummarySchema } from '../blizzard/schemas/achievem
 import { toAchievementsTimeline } from '../blizzard/dto/timeline.js';
 import { characterInputSchema } from './schemas.js';
 import { logger } from '../util/logger.js';
-import type { Env } from '../config/env.js';
 import { enrichTimestamps } from '../util/timestamps.js';
 
 // ── Helpers ────────────────────────────────────────────
@@ -144,8 +143,7 @@ function registerCustomTools(
 
 // ── Public entry point ─────────────────────────────────
 
-export function registerTools(server: McpServer, env: Env): void {
-  const client = new BlizzardClient(env);
+export function registerTools(server: McpServer, client: BlizzardClient): void {
   const allEndpoints: EndpointDef[] = [
     ...gamedataEndpoints,
     ...profileEndpoints,

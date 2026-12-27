@@ -12,27 +12,29 @@ import {
   validateBearerToken,
   getBaseUrl,
 } from './auth.js';
+import { BlizzardClient } from './blizzard/client.js';
 import type { Env } from './config/env.js';
 import { registerTools } from './mcp/tools.js';
 import { logger } from './util/logger.js';
 
-function createMcpHandler(env: Env) {
+function createMcpHandler(client: BlizzardClient) {
   return async (req: IncomingMessage, res: ServerResponse) => {
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-    });
-
     const server = new McpServer({
       name: 'mcp-wow-profile',
       version: '1.0.0',
     });
 
-    registerTools(server, env);
-    await server.connect(transport);
-
-    await transport.handleRequest(req, res);
-    await transport.close();
-    await server.close();
+    try {
+      registerTools(server, client);
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+      });
+      await server.connect(transport);
+      await transport.handleRequest(req, res);
+    } finally {
+      // The SDK closes the connected transport with its server.
+      await server.close();
+    }
   };
 }
 
@@ -42,7 +44,7 @@ function createMcpHandler(env: Env) {
  */
 export async function createApp(env: Env): Promise<Server> {
   await initAuthStore(env);
-  const handleMcp = createMcpHandler(env);
+  const handleMcp = createMcpHandler(new BlizzardClient(env));
 
   if (isAuthEnabled(env)) {
     logger.info('OAuth 2.1 auth is ENABLED (authorization_code + PKCE, client_credentials)');

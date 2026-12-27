@@ -17,7 +17,7 @@ export class TtlCache<T = unknown> {
   get(key: string): T | undefined {
     const entry = this.store.get(key);
     if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
+    if (Date.now() >= entry.expiresAt) {
       this.store.delete(key);
       return undefined;
     }
@@ -25,6 +25,8 @@ export class TtlCache<T = unknown> {
   }
 
   set(key: string, value: T): void {
+    if (this.ttlMs <= 0 || this.maxSize <= 0) return;
+
     // Evict oldest entries if at capacity
     if (this.store.size >= this.maxSize) {
       const oldest = this.store.keys().next().value;

@@ -13,6 +13,7 @@
 
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { z } from 'zod';
 import type { Env } from './config/env.js';
 import { createStore, type OAuthStore } from './store/index.js';
 import { logger } from './util/logger.js';
@@ -86,7 +87,7 @@ function escapeHtml(s: string): string {
 // ── PKCE ───────────────────────────────────────────────────────────────────────
 
 function verifyCodeChallenge(codeVerifier: string, codeChallenge: string, method: string): boolean {
-  if (method !== 'S256') return false;
+  if (method !== 'S256' || !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) return false;
   const computed = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
   return computed === codeChallenge;
 }
@@ -124,24 +125,58 @@ export function handleAuthServerMetadata(env: Env, req: IncomingMessage, res: Se
 
 // ── Dynamic Client Registration (RFC 7591) ────────────────────────────────────
 
+const loopbackAuthority = /^(http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d+)?(?=[/?]|$)/i;
+
+function isAllowedRedirectUri(uri: string): boolean {
+  // Reject ambiguous inputs before the URL parser strips or normalizes them.
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(uri)?.[1];
+  if (!authority || authority.includes('@') || /[\s\x00-\x1f\x7f\\#]|%(?![\da-f]{2})/i.test(uri)) return false;
+  const url = URL.parse(uri);
+  if (!url || url.hostname.includes('*')) return false;
+  return url.protocol === 'https:' || loopbackAuthority.test(uri);
+}
+
+function matchesRedirectUri(registered: string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  // RFC 8252 §7.3: only the HTTP loopback port may vary. Preserve the raw path and query.
+  if (!loopbackAuthority.test(requested)) return false;
+  const target = requested.replace(loopbackAuthority, '$1');
+  return registered.some(uri => typeof uri === 'string' && uri.replace(loopbackAuthority, '$1') === target
+    && isAllowedRedirectUri(uri));
+}
+
+// Dynamic clients use PKCE. The shared secret is only for the separate CLI grant.
+const registrationSchema = z.object({
+  redirect_uris: z.array(z.string().refine(isAllowedRedirectUri)).min(1),
+  client_name: z.string().refine(name => !name.includes('\0')).optional(),
+  grant_types: z.array(z.enum(['authorization_code', 'refresh_token']))
+    .refine(types => types.includes('authorization_code')).default(['authorization_code']),
+  response_types: z.array(z.literal('code')).length(1).default(['code']),
+  token_endpoint_auth_method: z.literal('none').default('none'),
+});
+
 export async function handleRegister(env: Env, req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!isAuthEnabled(env)) { res.writeHead(404).end(); return; }
   if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }).end(); return; }
 
-  let body: Record<string, unknown>;
+  let body: unknown;
   try {
-    body = JSON.parse((await readBody(req)).toString('utf8')) as Record<string, unknown>;
+    body = JSON.parse((await readBody(req)).toString('utf8'));
   } catch {
     json(res, 400, { error: 'invalid_request', error_description: 'Invalid JSON body' });
     return;
   }
 
-  const redirectUris = Array.isArray(body['redirect_uris']) ? (body['redirect_uris'] as string[]) : [];
-  const clientName = typeof body['client_name'] === 'string' ? body['client_name'] : undefined;
-  const grantTypes = Array.isArray(body['grant_types']) ? (body['grant_types'] as string[]) : ['authorization_code'];
-  const responseTypes = Array.isArray(body['response_types']) ? (body['response_types'] as string[]) : ['code'];
-  const tokenEndpointAuthMethod =
-    typeof body['token_endpoint_auth_method'] === 'string' ? body['token_endpoint_auth_method'] : 'none';
+  const parsed = registrationSchema.safeParse(body);
+  if (!parsed.success) {
+    const invalidRedirect = parsed.error.issues.some(issue => issue.path[0] === 'redirect_uris');
+    json(res, 400, { error: invalidRedirect ? 'invalid_redirect_uri' : 'invalid_client_metadata' });
+    return;
+  }
+  const {
+    redirect_uris: redirectUris, client_name: clientName, grant_types: grantTypes,
+    response_types: responseTypes, token_endpoint_auth_method: tokenEndpointAuthMethod,
+  } = parsed.data;
 
   const clientId = crypto.randomUUID();
   const record = { clientId, redirectUris, clientName, grantTypes, responseTypes, tokenEndpointAuthMethod };
@@ -244,76 +279,71 @@ function renderAuthorizePage(params: Record<string, string>, error?: string): st
 export async function handleAuthorize(env: Env, req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!isAuthEnabled(env)) { res.writeHead(404).end(); return; }
 
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.writeHead(405, { Allow: 'GET, POST' }).end();
+    return;
+  }
+
+  const form = req.method === 'GET'
+    ? new URL(req.url ?? '/', getBaseUrl(req)).searchParams
+    : new URLSearchParams((await readBody(req)).toString('utf8'));
+  const hidden: Record<string, string> = {};
+  for (const key of ['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state', 'scope']) {
+    const values = form.getAll(key);
+    if (values.length > 1 || values[0]?.includes('\0')) {
+      json(res, 400, { error: 'invalid_request' });
+      return;
+    }
+    if (values[0]) hidden[key] = values[0];
+  }
+
+  const {
+    client_id: clientId, redirect_uri: redirectUri, code_challenge: codeChallenge,
+    code_challenge_method: codeChallengeMethod, state, scope,
+  } = hidden;
+  if (hidden.response_type !== 'code' || !clientId || !redirectUri || !isAllowedRedirectUri(redirectUri)
+    || codeChallengeMethod !== 'S256' || !/^[\w-]{43}$/.test(codeChallenge)) {
+    json(res, 400, { error: 'invalid_request' });
+    return;
+  }
+
+  // Recheck the original URI string on POST too: hidden form fields are untrusted.
+  const client = await store.getClient(clientId);
+  if (!client || !matchesRedirectUri(client.redirectUris, redirectUri) || !client.responseTypes.includes('code')
+    || !client.grantTypes.includes('authorization_code') || client.tokenEndpointAuthMethod !== 'none') {
+    json(res, 400, { error: 'invalid_request' });
+    return;
+  }
+
   if (req.method === 'GET') {
-    const url = new URL(req.url ?? '/', getBaseUrl(req));
-    const params: Record<string, string> = {};
-    for (const key of ['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state', 'scope']) {
-      const v = url.searchParams.get(key);
-      if (v) params[key] = v;
-    }
-
-    if (params['response_type'] !== 'code' || !params['client_id'] || !params['redirect_uri'] || !params['code_challenge']) {
-      res.writeHead(400, { 'Content-Type': 'text/html' });
-      res.end(renderAuthorizePage(params, 'Missing required OAuth parameters.'));
-      return;
-    }
-
     res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end(renderAuthorizePage(params));
+    res.end(renderAuthorizePage(hidden));
     return;
   }
 
-  if (req.method === 'POST') {
-    const body = (await readBody(req)).toString('utf8');
-    const form = new URLSearchParams(body);
-
-    const responseType = form.get('response_type') ?? '';
-    const clientId = form.get('client_id') ?? '';
-    const redirectUri = form.get('redirect_uri') ?? '';
-    const codeChallenge = form.get('code_challenge') ?? '';
-    const codeChallengeMethod = form.get('code_challenge_method') ?? 'S256';
-    const state = form.get('state') ?? '';
-    const scope = form.get('scope') ?? '';
-    const passphrase = form.get('passphrase') ?? '';
-
-    const hidden: Record<string, string> = {};
-    for (const key of ['response_type', 'client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state', 'scope']) {
-      const v = form.get(key);
-      if (v) hidden[key] = v;
-    }
-
-    if (responseType !== 'code' || !clientId || !redirectUri || !codeChallenge) {
-      res.writeHead(400, { 'Content-Type': 'text/html' });
-      res.end(renderAuthorizePage(hidden, 'Missing required OAuth parameters.'));
-      return;
-    }
-
-    if (!passphrase || !safeEqual(passphrase, env.MCP_AUTH_SECRET ?? '')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(renderAuthorizePage(hidden, 'Incorrect passphrase. Please try again.'));
-      return;
-    }
-
-    const code = crypto.randomBytes(32).toString('base64url');
-    await store.setAuthCode(code, {
-      clientId,
-      redirectUri,
-      codeChallenge,
-      codeChallengeMethod,
-      expiresAtMs: Date.now() + 10 * 60 * 1000,
-      scope: scope || undefined,
-    });
-
-    const redirect = new URL(redirectUri);
-    redirect.searchParams.set('code', code);
-    if (state) redirect.searchParams.set('state', state);
-
-    res.writeHead(302, { Location: redirect.toString() });
-    res.end();
+  const passphrase = form.get('passphrase') ?? '';
+  if (!passphrase || !safeEqual(passphrase, env.MCP_AUTH_SECRET ?? '')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(renderAuthorizePage(hidden, 'Incorrect passphrase. Please try again.'));
     return;
   }
 
-  res.writeHead(405, { Allow: 'GET, POST' }).end();
+  const code = crypto.randomBytes(32).toString('base64url');
+  await store.setAuthCode(code, {
+    clientId,
+    redirectUri,
+    codeChallenge,
+    codeChallengeMethod,
+    expiresAtMs: Date.now() + 10 * 60 * 1000,
+    scope,
+  });
+
+  const redirect = new URL(redirectUri);
+  redirect.searchParams.set('code', code);
+  if (state) redirect.searchParams.set('state', state);
+
+  res.writeHead(302, { Location: redirect.toString() });
+  res.end();
 }
 
 // ── Token Endpoint ─────────────────────────────────────────────────────────────

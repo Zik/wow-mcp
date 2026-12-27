@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import type { Server, AddressInfo } from 'node:http';
 import type { Env } from '../src/config/env.js';
 import { createApp } from '../src/app.js';
+import { InMemoryStore } from '../src/store/memory.js';
 
 const TEST_AUTH_SECRET = 'test-passphrase-42';
 
@@ -81,6 +82,14 @@ describe('OAuth 2.1 auth', () => {
 
   // ── Dynamic client registration ───────────────────────────────────────────
 
+  function register(metadata: unknown) {
+    return fetch(`${baseUrl}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(metadata),
+    });
+  }
+
   it('registers a new client via POST /register', async () => {
     const res = await fetch(`${baseUrl}/register`, {
       method: 'POST',
@@ -96,6 +105,164 @@ describe('OAuth 2.1 auth', () => {
     assert.equal(res.status, 201);
     const body = (await res.json()) as { client_id: string };
     assert.ok(body.client_id);
+  });
+
+  it('rejects missing, malformed or unsafe redirect URIs, including mixed lists', async () => {
+    for (const redirect_uris of [
+      undefined, [], 'https://client.example/cb', [null], ['https://client.example/cb', 42],
+      ['/callback'], ['javascript:alert(1)'], ['https:/client.example/cb'], ['https://*.example/cb'],
+      ['https://client.example/#'], ['https://user@client.example/cb'], ['https://client.example/cb\n'],
+      ['http://client.example/cb'], ['http://localhost.example/cb'], ['http://127.0.0.1@client.example/cb'],
+      ['http://127.1/cb'], ['https://client.example/%zz'],
+    ]) {
+      const res = await register({ redirect_uris });
+      assert.equal(res.status, 400, JSON.stringify(redirect_uris));
+      assert.deepEqual(await res.json(), { error: 'invalid_redirect_uri' });
+    }
+  });
+
+  it('rejects malformed or unsupported public client metadata', async () => {
+    const redirect_uris = ['https://client.example/cb'];
+    for (const metadata of [
+      null, [], { redirect_uris, client_name: 42 }, { redirect_uris, grant_types: 'authorization_code' },
+      { redirect_uris, grant_types: ['refresh_token'] }, { redirect_uris, grant_types: ['authorization_code', 'implicit'] },
+      { redirect_uris, response_types: [] }, { redirect_uris, response_types: ['code', 'token'] },
+      { redirect_uris, token_endpoint_auth_method: 'client_secret_post' },
+    ]) {
+      const res = await register(metadata);
+      assert.equal(res.status, 400, JSON.stringify(metadata));
+      assert.deepEqual(await res.json(), { error: 'invalid_client_metadata' });
+    }
+  });
+
+  it('checks the registered callback, response type and S256 on both GET and POST', async () => {
+    const redirect_uri = 'https://client.example/callback?tenant=1';
+    const redirect_uris = ['http://127.0.0.1:8123/cb', 'http://[::1]:8123/cb', redirect_uri];
+    const registration = await register({ redirect_uris, grant_types: ['authorization_code', 'refresh_token'] });
+    assert.equal(registration.status, 201);
+    const { client_id } = await registration.json() as { client_id: string };
+    const params = new URLSearchParams({
+      client_id, redirect_uri, response_type: 'code', code_challenge_method: 'S256',
+      code_challenge: generatePkce().codeChallenge,
+    });
+    for (const [key, value] of [
+      ['client_id', 'unknown'], ['redirect_uri', 'https://other.example/callback'],
+      ['redirect_uri', 'https://client.example:443/callback?tenant=1'],
+      ['redirect_uri', 'https://client.example/callback?tenant=2'],
+      ['redirect_uri', 'http://localhost:8124/cb'], ['redirect_uri', 'https://127.0.0.1:8124/cb'],
+      ['redirect_uri', 'http://127.0.0.1:8124/cb/'], ['redirect_uri', 'http://127.0.0.1:8124/%63b'],
+      ['redirect_uri', 'http://127.0.0.1:8124/a/../cb'], ['redirect_uri', 'http://127.0.0.1:8124/cb?tenant=1'],
+      ['redirect_uri', 'invalid'],
+      ['response_type', 'token'], ['code_challenge_method', 'plain'], ['code_challenge_method', ''],
+      ['code_challenge', 'short'], ['code_challenge', '+'.repeat(43)], ['duplicate', 'https://other.example/cb'],
+    ]) {
+      const invalid = new URLSearchParams(params);
+      if (key === 'duplicate') invalid.append('redirect_uri', value);
+      else if (value) invalid.set(key, value);
+      else invalid.delete(key);
+      const get = await fetch(`${baseUrl}/authorize?${invalid}`, { redirect: 'manual' });
+      invalid.set('passphrase', TEST_AUTH_SECRET);
+      const post = await fetch(`${baseUrl}/authorize`, { method: 'POST', body: invalid, redirect: 'manual' });
+      for (const res of [get, post]) {
+        assert.equal(res.status, 400, `${key}=${value}`);
+        assert.equal(res.headers.get('location'), null);
+        assert.deepEqual(await res.json(), { error: 'invalid_request' });
+      }
+    }
+
+    params.set('passphrase', TEST_AUTH_SECRET);
+    const res = await fetch(`${baseUrl}/authorize`, { method: 'POST', body: params, redirect: 'manual' });
+    assert.equal(res.status, 302);
+    const callback = new URL(res.headers.get('location')!);
+    assert.ok(callback.searchParams.get('code'));
+    callback.searchParams.delete('code');
+    assert.equal(callback.href, redirect_uri);
+  });
+
+  it('allows a native client to choose a loopback port and binds the code to that port', async () => {
+    for (const host of ['127.0.0.1', '[::1]', 'localhost']) {
+      const registered = `http://${host}:8123/cb?tenant=1`;
+      const redirect_uri = `http://${host}:8124/cb?tenant=1`;
+      const registration = await register({ redirect_uris: [registered] });
+      assert.equal(registration.status, 201);
+      const { client_id } = await registration.json() as { client_id: string };
+      const { codeVerifier, codeChallenge } = generatePkce();
+      const params = new URLSearchParams({
+        client_id, redirect_uri, response_type: 'code', code_challenge_method: 'S256', code_challenge: codeChallenge,
+      });
+      const page = await fetch(`${baseUrl}/authorize?${params}`, { redirect: 'manual' });
+      assert.equal(page.status, 200);
+      params.set('passphrase', TEST_AUTH_SECRET);
+      // Codes are single-use, including failed exchanges.
+      for (const exchangeUri of [registered, redirect_uri]) {
+        const res = await fetch(`${baseUrl}/authorize`, { method: 'POST', body: params, redirect: 'manual' });
+        assert.equal(res.status, 302);
+        const callback = new URL(res.headers.get('location')!);
+        const code = callback.searchParams.get('code')!;
+        assert.ok(code);
+        callback.searchParams.delete('code');
+        assert.equal(callback.href, redirect_uri);
+        const token = await fetch(`${baseUrl}/token`, {
+          method: 'POST',
+          body: new URLSearchParams({
+            client_id, redirect_uri: exchangeUri, code, code_verifier: codeVerifier, grant_type: 'authorization_code',
+          }),
+        });
+        const body = await token.json() as { error?: string; access_token?: string };
+        if (exchangeUri === registered) {
+          assert.equal(token.status, 400);
+          assert.equal(body.error, 'invalid_grant');
+        } else {
+          assert.equal(token.status, 200);
+          assert.ok(body.access_token);
+        }
+      }
+    }
+  });
+
+  it('refuses legacy client records that do not allow code + PKCE', async (t) => {
+    const redirect_uri = 'https://client.example/cb';
+    const legacy = {
+      clientId: 'legacy', redirectUris: [redirect_uri], grantTypes: ['authorization_code'],
+      responseTypes: ['code'], tokenEndpointAuthMethod: 'none',
+    };
+    const lookup = t.mock.method(InMemoryStore.prototype, 'getClient');
+    const params = new URLSearchParams({
+      client_id: legacy.clientId, redirect_uri, response_type: 'code', code_challenge_method: 'S256',
+      code_challenge: generatePkce().codeChallenge, passphrase: TEST_AUTH_SECRET,
+    });
+    for (const fields of [
+      { grantTypes: ['refresh_token'] }, { responseTypes: ['token'] }, { tokenEndpointAuthMethod: 'client_secret_basic' },
+    ]) {
+      lookup.mock.mockImplementationOnce(async () => ({ ...legacy, ...fields }));
+      const res = await fetch(`${baseUrl}/authorize`, { method: 'POST', body: params, redirect: 'manual' });
+      assert.equal(res.status, 400);
+      assert.equal(res.headers.get('location'), null);
+    }
+    assert.equal(lookup.mock.callCount(), 3);
+  });
+
+  it('rejects a short PKCE verifier even when its digest matches', async () => {
+    const redirect_uri = 'https://client.example/cb';
+    const registration = await register({ redirect_uris: [redirect_uri] });
+    const { client_id } = await registration.json() as { client_id: string };
+    const code_verifier = 'short';
+    const authorization = await fetch(`${baseUrl}/authorize`, {
+      method: 'POST', redirect: 'manual',
+      body: new URLSearchParams({
+        client_id, redirect_uri, response_type: 'code', code_challenge_method: 'S256',
+        code_challenge: crypto.createHash('sha256').update(code_verifier).digest('base64url'),
+        passphrase: TEST_AUTH_SECRET,
+      }),
+    });
+    assert.equal(authorization.status, 302);
+    const code = new URL(authorization.headers.get('location')!).searchParams.get('code')!;
+    const res = await fetch(`${baseUrl}/token`, {
+      method: 'POST',
+      body: new URLSearchParams({ client_id, redirect_uri, code, code_verifier, grant_type: 'authorization_code' }),
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json() as { error: string }).error, 'invalid_grant');
   });
 
   // ── /mcp without token ────────────────────────────────────────────────────
