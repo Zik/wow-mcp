@@ -99,6 +99,7 @@ export function handleProtectedResourceMetadata(env: Env, req: IncomingMessage, 
   json(res, 200, {
     resource: base,
     authorization_servers: [base],
+    scopes_supported: ['offline_access'],
     bearer_methods_supported: ['header'],
   });
 }
@@ -114,10 +115,10 @@ export function handleAuthServerMetadata(env: Env, req: IncomingMessage, res: Se
     token_endpoint: `${base}/token`,
     registration_endpoint: `${base}/register`,
     response_types_supported: ['code'],
-    grant_types_supported: ['authorization_code', 'client_credentials'],
+    grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
-    scopes_supported: [],
+    scopes_supported: ['offline_access'],
   });
 }
 
@@ -171,25 +172,71 @@ function renderAuthorizePage(params: Record<string, string>, error?: string): st
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Authorize — WoW MCP</title>
+  <meta name="referrer" content="no-referrer">
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 420px; margin: 80px auto; padding: 0 20px; }
-    h1 { font-size: 1.4em; }
-    label { display: block; margin: 16px 0 6px; font-weight: 600; }
-    input[type="password"] { width: 100%; padding: 10px; font-size: 1em; box-sizing: border-box; border: 1px solid #ccc; border-radius: 6px; }
-    button { margin-top: 16px; padding: 10px 24px; font-size: 1em; cursor: pointer; border: none; border-radius: 6px; background: #4f46e5; color: #fff; }
-    .error { color: #c00; margin-top: 12px; }
+    * { box-sizing: border-box }
+    body {
+      margin: 0; min-height: 100vh; min-height: 100svh; padding: 64px 18px 34px;
+      display: grid; place-items: center; isolation: isolate; color: #ede6d7;
+      font: 16px/1.5 system-ui, sans-serif; color-scheme: dark;
+      background: radial-gradient(ellipse at 50% 32%, #23516c 0, #10243d 40%, #060b16 80%);
+    }
+    body::before, body::after { content: ""; position: fixed; inset: 0; z-index: -1 }
+    body::before {
+      background: radial-gradient(1.5px 1.5px at 12% 18%, #ffefbf, transparent) 0 0/193px 137px,
+        radial-gradient(2px 2px at 72% 68%, #98d7ff, transparent) 0 0/317px 219px,
+        radial-gradient(1px 1px at 33% 44%, #fff, transparent) 0 0/93px 111px;
+      opacity: .65;
+    }
+    body::after {
+      background: linear-gradient(165deg, #224057, #080f1c 64%, #030610);
+      clip-path: polygon(0 43%, 7% 55%, 13% 48%, 24% 67%, 29% 62%, 46% 79%,
+        62% 66%, 69% 71%, 80% 51%, 84% 56%, 94% 39%, 100% 48%, 100% 100%, 0 100%);
+    }
+    main {
+      width: min(100%, 420px); padding: 0 clamp(22px, 6vw, 42px) 42px; text-align: center;
+      border: 1px solid #ba915b; outline: 1px solid #83633c88; outline-offset: -7px;
+      border-radius: 14px; background: linear-gradient(#14273b, #0b1424 54%, #0c111c);
+      box-shadow: 0 28px 80px #020510aa, inset 0 0 32px #0006;
+    }
+    svg { display: block; width: 112px; margin: -50px auto 10px; filter: drop-shadow(0 0 16px #36bcff66) }
+    h1 { margin: 0; color: #ffe1a3; font: 500 clamp(26px, 7vw, 34px)/1.2 Georgia, serif }
+    h1 span { display: block; color: #e6bc75; font: 700 13px/2 system-ui; letter-spacing: .24em; text-transform: uppercase }
+    p { margin: 14px auto 26px; max-width: 30ch; font-size: 15px; color: #bccada }
+    label { display: block; text-align: left; margin-bottom: 7px; color: #ead9bc; font-size: 14px; font-weight: 600 }
+    input, button { width: 100%; padding: 13px 15px; border-radius: 6px; font: inherit }
+    input { background: #060c16; border: 1px solid #53627a; color: white; letter-spacing: .14em }
+    input:focus, button:focus-visible { outline: 2px solid #7edfff; outline-offset: 2px }
+    button {
+      margin-top: 22px; cursor: pointer; color: #291a0d; font-weight: 750; border: 1px solid #ffe4a3;
+      background: linear-gradient(#f8d793, #cb9047); box-shadow: inset 0 0 0 2px #7f501736, 0 4px 14px #0005;
+    }
+    button:hover { filter: brightness(1.1) }
+    button:active { transform: translateY(1px) }
+    .error { color: #ffb6a7; margin: -10px auto 18px }
   </style>
 </head>
 <body>
-  <h1>🛡️ WoW MCP Authorization</h1>
+<main>
+  <svg viewBox="0 0 112 112" aria-hidden="true" fill="none" stroke="#e9c27c">
+    <circle cx="56" cy="56" r="46" fill="#091525" stroke-width="2"/>
+    <circle cx="56" cy="56" r="40" stroke-dasharray="1 4" stroke-width="3"/>
+    <circle cx="56" cy="56" r="34" fill="#133553" stroke="#6babc8"/>
+    <path d="M56 3l6 10-6 7-6-7zM56 109l6-10-6-7-6 7zM3 56l10-6 7 6-7 6zM109 56l-10-6-7 6 7 6z" fill="#b88749"/>
+    <path d="M56 23l10 23 19 10-19 10-10 23-10-23-19-10 19-10z" fill="#0b2137" stroke-width="2"/>
+    <path d="M56 35l10 21-10 21-10-21z" fill="#3ecaff" stroke="#bafaff"/>
+    <path d="M56 35v42L46 56z" fill="#ccffff" stroke="none"/>
+  </svg>
+  <h1><span>WoW MCP</span> Authorization</h1>
   <p>Enter the server passphrase to authorize this client.</p>
-  ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+  ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ''}
   <form method="POST" action="/authorize">
     ${hidden}
     <label for="passphrase">Passphrase</label>
-    <input type="password" id="passphrase" name="passphrase" required autofocus>
+    <input type="password" id="passphrase" name="passphrase" autocomplete="current-password" required autofocus>
     <button type="submit">Authorize</button>
   </form>
+</main>
 </body>
 </html>`;
 }
@@ -271,6 +318,12 @@ export async function handleAuthorize(env: Env, req: IncomingMessage, res: Serve
 
 // ── Token Endpoint ─────────────────────────────────────────────────────────────
 
+const refreshLifetimeMs = 90 * 24 * 60 * 60 * 1000;
+
+function digest(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
 export async function handleTokenRequest(env: Env, req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (!isAuthEnabled(env)) { json(res, 404, { error: 'not_found' }); return; }
   if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }).end(); return; }
@@ -287,20 +340,49 @@ export async function handleTokenRequest(env: Env, req: IncomingMessage, res: Se
   const grantType = formParams.get('grant_type');
   const ttlSeconds = env.MCP_TOKEN_TTL_SECONDS ?? 3600;
 
+  const clientId = formParams.get('client_id') ?? '';
+  const issuePair = async (id: string, verifier: string, scope?: string) => {
+    const token = crypto.randomBytes(32).toString('base64url');
+    await store.setToken(token, { expiresAtMs: Date.now() + ttlSeconds * 1000 });
+    json(res, 200, {
+      access_token: token,
+      refresh_token: `${id}.${verifier}`,
+      token_type: 'Bearer',
+      expires_in: ttlSeconds,
+      ...(scope ? { scope } : {}),
+    }, { 'Cache-Control': 'no-store' });
+  };
+
+  if (grantType === 'refresh_token') {
+    const match = /^([\w-]{43})\.([\w-]{43})$/.exec(formParams.get('refresh_token') ?? '');
+    if (!match || !clientId) {
+      json(res, 400, { error: 'invalid_grant' });
+      return;
+    }
+    const [, id, verifier] = match;
+    const next = crypto.randomBytes(32).toString('base64url');
+    const session = await store.rotateSession(
+      digest(id), clientId, digest(verifier), digest(next), Date.now() + refreshLifetimeMs,
+    );
+    if (!session) {
+      json(res, 400, { error: 'invalid_grant' });
+      return;
+    }
+    await issuePair(id, next, session.scope);
+    return;
+  }
+
   // ── authorization_code ────────────────────────────────────────────────────
   if (grantType === 'authorization_code') {
     const code = formParams.get('code') ?? '';
     const codeVerifier = formParams.get('code_verifier') ?? '';
     const redirectUri = formParams.get('redirect_uri') ?? '';
-    const clientId = formParams.get('client_id') ?? '';
 
-    const rec = await store.getAuthCode(code);
+    const rec = await store.consumeAuthCode(code);
     if (!rec) {
       json(res, 400, { error: 'invalid_grant', error_description: 'Unknown or expired authorization code' });
       return;
     }
-
-    await store.deleteAuthCode(code);
 
     if (rec.expiresAtMs <= Date.now()) {
       json(res, 400, { error: 'invalid_grant', error_description: 'Authorization code expired' });
@@ -317,15 +399,10 @@ export async function handleTokenRequest(env: Env, req: IncomingMessage, res: Se
       return;
     }
 
-    const token = crypto.randomBytes(32).toString('base64url');
-    await store.setToken(token, { expiresAtMs: Date.now() + ttlSeconds * 1000 });
-
-    json(res, 200, {
-      access_token: token,
-      token_type: 'Bearer',
-      expires_in: ttlSeconds,
-      ...(rec.scope ? { scope: rec.scope } : {}),
-    }, { 'Cache-Control': 'no-store' });
+    const id = crypto.randomBytes(32).toString('base64url');
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    await store.createSession(digest(id), clientId, digest(verifier), Date.now() + refreshLifetimeMs, rec.scope);
+    await issuePair(id, verifier, rec.scope);
     return;
   }
 

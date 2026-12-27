@@ -34,6 +34,14 @@ export class PostgresStore implements OAuthStore {
         created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS oauth_refresh_sessions (
+        id_hash                TEXT PRIMARY KEY,
+        client_id              TEXT NOT NULL,
+        verifier_hash          TEXT NOT NULL,
+        expires_at_ms          BIGINT NOT NULL,
+        scope                  TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS oauth_tokens (
         token                  TEXT PRIMARY KEY,
         expires_at_ms          BIGINT NOT NULL,
@@ -93,10 +101,10 @@ export class PostgresStore implements OAuthStore {
 
   // ── Auth codes ─────────────────────────────────────────────────────────────
 
-  async getAuthCode(code: string): Promise<AuthCodeRecord | undefined> {
+  async consumeAuthCode(code: string): Promise<AuthCodeRecord | undefined> {
     const { rows } = await this.pool.query(
-      `SELECT client_id, redirect_uri, code_challenge, code_challenge_method, expires_at_ms, scope
-       FROM oauth_auth_codes WHERE code = $1`,
+      `DELETE FROM oauth_auth_codes WHERE code = $1
+       RETURNING client_id, redirect_uri, code_challenge, code_challenge_method, expires_at_ms, scope`,
       [code],
     );
     if (rows.length === 0) return undefined;
@@ -119,8 +127,25 @@ export class PostgresStore implements OAuthStore {
     );
   }
 
-  async deleteAuthCode(code: string): Promise<void> {
-    await this.pool.query(`DELETE FROM oauth_auth_codes WHERE code = $1`, [code]);
+  async createSession(id: string, clientId: string, verifier: string, expiresAtMs: number, scope?: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO oauth_refresh_sessions (id_hash, client_id, verifier_hash, expires_at_ms, scope)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, clientId, verifier, expiresAtMs, scope ?? null],
+    );
+  }
+
+  async rotateSession(id: string, clientId: string, verifier: string, next: string, expiresAtMs: number) {
+    // PostgreSQL serializes concurrent updates. Replay expires the whole session.
+    const { rows } = await this.pool.query(
+      `UPDATE oauth_refresh_sessions
+       SET verifier_hash = $4, expires_at_ms = CASE WHEN verifier_hash = $3 THEN $5::bigint ELSE 0 END
+       WHERE id_hash = $1 AND client_id = $2 AND expires_at_ms > $6
+       RETURNING scope, expires_at_ms > 0 AS valid`,
+      [id, clientId, verifier, next, expiresAtMs, Date.now()],
+    );
+    if (!rows[0]?.valid) return;
+    return { scope: rows[0].scope ?? undefined };
   }
 
   // ── Tokens ─────────────────────────────────────────────────────────────────
@@ -149,6 +174,7 @@ export class PostgresStore implements OAuthStore {
 
   async cleanup(): Promise<void> {
     const now = Date.now();
+    await this.pool.query(`DELETE FROM oauth_refresh_sessions WHERE expires_at_ms <= $1`, [now]);
     await this.pool.query(`DELETE FROM oauth_auth_codes WHERE expires_at_ms <= $1`, [now]);
     await this.pool.query(`DELETE FROM oauth_tokens WHERE expires_at_ms <= $1`, [now]);
   }

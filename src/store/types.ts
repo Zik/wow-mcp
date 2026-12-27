@@ -33,9 +33,12 @@ export interface OAuthStore {
   setClient(clientId: string, record: ClientRecord): Promise<void>;
 
   // Authorization codes
-  getAuthCode(code: string): Promise<AuthCodeRecord | undefined>;
+  consumeAuthCode(code: string): Promise<AuthCodeRecord | undefined>;
   setAuthCode(code: string, record: AuthCodeRecord): Promise<void>;
-  deleteAuthCode(code: string): Promise<void>;
+
+  // One active verifier per client session. A stale verifier revokes the session.
+  createSession(id: string, clientId: string, verifier: string, expiresAtMs: number, scope?: string): Promise<void>;
+  rotateSession(id: string, clientId: string, verifier: string, next: string, expiresAtMs: number): Promise<{ scope?: string } | undefined>;
 
   // Tokens
   getToken(token: string): Promise<TokenRecord | undefined>;

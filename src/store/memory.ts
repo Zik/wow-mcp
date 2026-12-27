@@ -3,6 +3,7 @@ import type { OAuthStore, ClientRecord, AuthCodeRecord, TokenRecord } from './ty
 export class InMemoryStore implements OAuthStore {
   private clients = new Map<string, ClientRecord>();
   private authCodes = new Map<string, AuthCodeRecord>();
+  private sessions = new Map<string, { clientId: string; verifier: string; expiresAtMs: number; scope?: string }>();
   private tokens = new Map<string, TokenRecord>();
 
   async init(): Promise<void> { /* nothing to do */ }
@@ -19,16 +20,30 @@ export class InMemoryStore implements OAuthStore {
 
   // ── Auth codes ─────────────────────────────────────────────────────────────
 
-  async getAuthCode(code: string): Promise<AuthCodeRecord | undefined> {
-    return this.authCodes.get(code);
+  async consumeAuthCode(code: string): Promise<AuthCodeRecord | undefined> {
+    const record = this.authCodes.get(code);
+    this.authCodes.delete(code);
+    return record;
   }
 
   async setAuthCode(code: string, record: AuthCodeRecord): Promise<void> {
     this.authCodes.set(code, record);
   }
 
-  async deleteAuthCode(code: string): Promise<void> {
-    this.authCodes.delete(code);
+  async createSession(id: string, clientId: string, verifier: string, expiresAtMs: number, scope?: string): Promise<void> {
+    this.sessions.set(id, { clientId, verifier, expiresAtMs, scope });
+  }
+
+  async rotateSession(id: string, clientId: string, verifier: string, next: string, expiresAtMs: number) {
+    const session = this.sessions.get(id);
+    if (!session || session.clientId !== clientId || session.expiresAtMs <= Date.now()) return;
+    if (session.verifier !== verifier) {
+      this.sessions.delete(id);
+      return;
+    }
+    session.verifier = next;
+    session.expiresAtMs = expiresAtMs;
+    return { scope: session.scope };
   }
 
   // ── Tokens ─────────────────────────────────────────────────────────────────
@@ -49,6 +64,7 @@ export class InMemoryStore implements OAuthStore {
 
   async cleanup(): Promise<void> {
     const now = Date.now();
+    for (const [k, v] of this.sessions) if (v.expiresAtMs <= now) this.sessions.delete(k);
     for (const [k, v] of this.authCodes) if (v.expiresAtMs <= now) this.authCodes.delete(k);
     for (const [k, v] of this.tokens) if (v.expiresAtMs <= now) this.tokens.delete(k);
   }

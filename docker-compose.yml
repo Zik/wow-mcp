@@ -1,41 +1,50 @@
+name: wow-mcp
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: mcp-wow-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: wow_mcp
-      POSTGRES_PASSWORD: wow_mcp
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: wow_mcp
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U wow_mcp"]
+      test: [CMD-SHELL, pg_isready -U wow_mcp -d wow_mcp]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: 10m
+        max-file: '3'
 
-  mcp-wow-profile:
+  mcp:
     build: .
-    container_name: mcp-wow-profile
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
-    env_file:
-      - .env
     environment:
-      - NODE_ENV=production
-      - DATABASE_URL=postgresql://wow_mcp:wow_mcp@postgres:5432/wow_mcp
+      NODE_ENV: production
+      BNET_CLIENT_ID: ${BNET_CLIENT_ID:?Set BNET_CLIENT_ID in .env}
+      BNET_CLIENT_SECRET: ${BNET_CLIENT_SECRET:?Set BNET_CLIENT_SECRET in .env}
+      MCP_AUTH_SECRET: ${MCP_AUTH_SECRET:?Set MCP_AUTH_SECRET in .env}
+      DATABASE_URL: postgresql://wow_mcp:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/wow_mcp
+      MCP_TOKEN_TTL_SECONDS: ${MCP_TOKEN_TTL_SECONDS:-3600}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      HTTP_TIMEOUT_MS: ${HTTP_TIMEOUT_MS:-15000}
+      HTTP_RETRY_LIMIT: ${HTTP_RETRY_LIMIT:-2}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+      CACHE_SIZE: ${CACHE_SIZE:-500}
     ports:
-      - "3000:3000"
+      - 127.0.0.1:3000:3000
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: 10m
+        max-file: '3'

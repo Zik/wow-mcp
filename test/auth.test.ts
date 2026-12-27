@@ -73,6 +73,8 @@ describe('OAuth 2.1 auth', () => {
     assert.ok(body['authorization_endpoint']);
     assert.ok(body['token_endpoint']);
     assert.ok(body['registration_endpoint']);
+    assert.ok((body['grant_types_supported'] as string[]).includes('refresh_token'));
+    assert.ok((body['scopes_supported'] as string[]).includes('offline_access'));
     const methods = body['code_challenge_methods_supported'] as string[];
     assert.ok(methods.includes('S256'), 'Must include S256');
   });
@@ -129,12 +131,13 @@ describe('OAuth 2.1 auth', () => {
     assert.equal(res.status, 200);
     const body = (await res.json()) as { access_token: string; token_type: string };
     assert.ok(body.access_token);
+    assert.ok(!('refresh_token' in body));
     assert.equal(body.token_type, 'Bearer');
   });
 
   // ── Authorization code + PKCE (full ChatGPT flow) ────────────────────────
 
-  it('completes full authorization_code + PKCE flow', async () => {
+  it('completes full authorization_code + PKCE flow with rotation and replay protection', async (t) => {
     // 1. Register a client
     const regRes = await fetch(`${baseUrl}/register`, {
       method: 'POST',
@@ -174,6 +177,7 @@ describe('OAuth 2.1 auth', () => {
         code_challenge: codeChallenge,
         code_challenge_method: 'S256',
         state: 'xyz',
+        scope: 'offline_access',
         passphrase: TEST_AUTH_SECRET,
       }).toString(),
     });
@@ -199,23 +203,45 @@ describe('OAuth 2.1 auth', () => {
       }).toString(),
     });
     assert.equal(tokenRes.status, 200);
-    const tokenBody = (await tokenRes.json()) as { access_token: string; token_type: string };
+    const tokenBody = (await tokenRes.json()) as { access_token: string; token_type: string; refresh_token: string };
     assert.ok(tokenBody.access_token);
     assert.equal(tokenBody.token_type, 'Bearer');
 
-    // 6. Use token to call /mcp
-    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+    const initialize = (token: string) => fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json, text/event-stream',
-        'Authorization': `Bearer ${tokenBody.access_token}`,
+        'Authorization': `Bearer ${token}`,
       },
       body: MCP_INIT_BODY,
     });
+    const refresh = (token: string, client = client_id) => fetch(`${baseUrl}/token`, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: token, client_id: client }),
+    });
+
+    assert.ok(tokenBody.refresh_token);
+    assert.equal((await initialize(tokenBody.access_token)).status, 200);
+    assert.equal((await initialize(tokenBody.refresh_token)).status, 401);
+    const later = Date.now() + 3601_000;
+    t.mock.method(Date, 'now', () => later);
+    assert.equal((await initialize(tokenBody.access_token)).status, 401);
+    assert.equal((await refresh(tokenBody.refresh_token, 'other')).status, 400);
+    const res = await refresh(tokenBody.refresh_token);
+    assert.equal(res.status, 200);
+    const pair = await res.json() as { access_token: string; refresh_token: string; scope: string };
+    assert.equal(pair.scope, 'offline_access');
+    assert.ok(pair.refresh_token && pair.refresh_token !== tokenBody.refresh_token);
+    const mcpRes = await initialize(pair.access_token);
     assert.equal(mcpRes.status, 200);
     const mcpText = await mcpRes.text();
     assert.ok(mcpText.includes('"mcp-wow-profile"'));
+
+    const results = await Promise.all([refresh(pair.refresh_token), refresh(pair.refresh_token)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+    const winner = await results.find(r => r.ok)!.json() as { refresh_token: string };
+    assert.equal((await refresh(winner.refresh_token)).status, 400);
   });
 
   // ── Static secret as bearer token (Warp / simple clients) ──────────────
