@@ -24,7 +24,7 @@ export interface EndpointDef {
   namespace: NamespaceType;
   /** Zod schemas for tool input parameters (path params + any extras). */
   inputSchema: Record<string, z.ZodType>;
-  /** If true, an extra optional `searchQuery` param is added for arbitrary query params. */
+  /** Adds optional search filters, pagination, sorting and the legacy JSON searchQuery. */
   isSearch?: boolean;
 }
 
