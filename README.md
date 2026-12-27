@@ -27,9 +27,13 @@
 
 🔐 **Authentication:** OAuth with PKCE, automatic token refresh, and PostgreSQL session storage.
 
-🐳 **Self-hosting:** Docker Compose, a local port, and an Nginx example for HTTPS.
+🐳 **Self-hosting:** an HTTP MCP server for local use or remote hosting, with Docker Compose and an Nginx example for HTTPS. The transport is Streamable HTTP; stdio is not supported.
 
 ## 🚀 Quick start
+
+### Common setup
+
+Run these steps on the computer or server that will host MCP.
 
 You need Docker Compose v2 and application credentials from the [Blizzard Developer Portal](https://develop.battle.net/access/clients). A ready-to-use Linux/amd64 image is published to [GHCR](https://github.com/Zik/wow-mcp/pkgs/container/wow-mcp) after CI passes.
 
@@ -61,6 +65,30 @@ MCP listens on `127.0.0.1:3000`; the database is only accessible inside Docker. 
 
 The response cache and Blizzard application token are reused across requests within one server instance. Set `CACHE_TTL_SECONDS=0` or `CACHE_SIZE=0` to disable caching.
 
+### Local use
+
+Complete the common setup on your computer, then connect a local MCP client that supports Streamable HTTP to:
+
+```text
+URL:  http://127.0.0.1:3000/mcp
+Auth: OAuth
+```
+
+HTTPS is not needed for this loopback connection. The client must run on the same computer and support OAuth for local HTTP servers. Cloud-hosted clients such as ChatGPT cannot reach your computer's `127.0.0.1`; use a publicly reachable HTTPS endpoint as described below.
+
+### Remote hosting
+
+Complete the common setup on your server. Point your domain's DNS record to that server and set up HTTPS with the [Nginx example](deploy/nginx.conf.example). Replace `wow-mcp.example.com` with your domain and set the paths to your certificate and key. The example targets Nginx 1.25.1+ on the same host; configure certificate issuance and renewal separately. Allow external HTTPS access on port 443; keep the MCP port bound to loopback.
+
+Connect ChatGPT, Codex, or another compatible MCP client to:
+
+```text
+URL:  https://wow-mcp.example.com/mcp
+Auth: OAuth
+```
+
+For cloud-hosted clients, this HTTPS endpoint must be publicly reachable.
+
 ## 🔄 Updating
 
 In the directory containing your Compose file and `.env`:
@@ -74,14 +102,7 @@ Only MCP is updated; PostgreSQL data and `.env` are preserved. The `latest` tag 
 
 ## 🔌 Connecting
 
-Set up HTTPS in front of MCP: use the [Nginx example](deploy/nginx.conf.example), replace `wow-mcp.example.com` with your domain, and set the paths to your certificate and key. The example targets Nginx 1.25.1+ on the same host; configure certificate issuance and renewal separately.
-
-In ChatGPT, Codex, or another MCP client, enter:
-
-```text
-URL:  https://wow-mcp.example.com/mcp
-Auth: OAuth
-```
+Use the local or remote URL from the quick start and select OAuth in your MCP client.
 
 The client registers automatically. Enter `MCP_AUTH_SECRET` on the sign-in page. Blizzard credentials stay on the server.
 
