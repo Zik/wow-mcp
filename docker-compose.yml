@@ -21,7 +21,7 @@ services:
         max-file: '3'
 
   mcp:
-    build: .
+    image: ${MCP_IMAGE:-ghcr.io/zik/wow-mcp:latest}
     restart: unless-stopped
     depends_on:
       postgres:

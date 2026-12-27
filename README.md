@@ -23,12 +23,13 @@
 
 ## 🚀 Запуск
 
-Нужны Docker Compose и ключи приложения из [Blizzard Developer Portal](https://develop.battle.net/access/clients).
+Нужны Docker Compose v2 и ключи приложения из [Blizzard Developer Portal](https://develop.battle.net/access/clients). Готовый образ для Linux/amd64 публикуется в [GHCR](https://github.com/Zik/wow-mcp/pkgs/container/wow-mcp) после успешного CI.
 
 ```bash
-git clone https://github.com/Zik/wow-mcp.git
-cd wow-mcp
-cp .env.example .env
+mkdir wow-mcp && cd wow-mcp
+curl -fsSLO https://raw.githubusercontent.com/Zik/wow-mcp/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Zik/wow-mcp/main/.env.example -o .env
+chmod 600 .env
 ```
 
 Заполни четыре поля в `.env`:
@@ -43,13 +44,25 @@ cp .env.example .env
 Для каждого пароля можно получить новое значение командой `openssl rand -hex 32`.
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d --wait --wait-timeout 120
 curl http://127.0.0.1:3000/health
 ```
 
 MCP слушает `127.0.0.1:3000`; база доступна только внутри Docker. Сессии сохраняются в `data/postgres/`. Файл `.env`, ключи и данные базы исключены из Git и Docker-контекста.
 
 Кэш ответов и служебный токен Blizzard используются повторно между запросами одного экземпляра сервера. Для отключения кэша задай `CACHE_TTL_SECONDS=0` или `CACHE_SIZE=0`.
+
+## 🔄 Обновление
+
+В каталоге с Compose-файлом и `.env`:
+
+```bash
+docker compose pull mcp
+docker compose up -d --no-deps --wait --wait-timeout 120 mcp
+```
+
+Обновляется только MCP; данные PostgreSQL и `.env` сохраняются. Тег `latest` указывает на последний опубликованный образ из `main`. Для закрепления версии или отката укажи в `.env` значение `MCP_IMAGE=ghcr.io/zik/wow-mcp:sha-<полный SHA коммита>` и выполни те же команды.
 
 ## 🔌 Подключение
 
@@ -70,7 +83,7 @@ Access token действует час. Refresh token обновляется п�
 
 ## 🛠️ Разработка
 
-Node.js 22+. Для запуска без Docker передай переменные окружения из `.env.example` через оболочку или `node --env-file=.env dist/index.js`. Без `DATABASE_URL` OAuth-состояние хранится в памяти.
+Node.js 22+. Клонируй репозиторий для работы с исходниками. Для запуска без Docker передай переменные окружения из `.env.example` через оболочку или `node --env-file=.env dist/index.js`. Без `DATABASE_URL` OAuth-состояние хранится в памяти.
 
 ```bash
 npm ci

@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -41,3 +45,52 @@ jobs:
         run: docker compose --env-file .env.example config --quiet
       - name: Build Docker image
         run: docker build --tag wow-mcp:ci .
+
+  publish:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Build and verify image
+        env:
+          SOURCE_REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${SOURCE_REPOSITORY,,}"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$SOURCE_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.title=WoW MCP" \
+            --tag "$image:sha-$GITHUB_SHA" --tag "$image:latest" .
+          docker run --detach --name wow-mcp-smoke \
+            --env BNET_CLIENT_ID=ci-placeholder \
+            --env BNET_CLIENT_SECRET=ci-placeholder \
+            --env MCP_AUTH_SECRET=ci-placeholder \
+            "$image:sha-$GITHUB_SHA"
+          trap 'docker rm -f wow-mcp-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' wow-mcp-smoke)
+            if [ "$health" = healthy ]; then
+              exit 0
+            fi
+            if [ "$health" = unhealthy ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo 'Container health check failed' >&2
+          exit 1
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Publish images
+        env:
+          SOURCE_REPOSITORY: ${{ github.repository }}
+        run: |
+          image="ghcr.io/${SOURCE_REPOSITORY,,}"
+          docker push "$image:sha-$GITHUB_SHA"
+          docker push "$image:latest"
